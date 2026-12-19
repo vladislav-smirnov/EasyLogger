@@ -1,17 +1,37 @@
+import java.util.Properties
+
 pluginManagement {
     repositories {
-        mavenLocal()
+        mavenCentral()
+        google()
         gradlePluginPortal()
+    }
+}
+
+dependencyResolutionManagement {
+    repositories {
         mavenCentral()
         google()
     }
 }
 
-plugins {
-    id("org.gradle.toolchains.foojay-resolver-convention") version "0.8.0"
-}
-
 rootProject.name = "easylogger"
-include("gradle-plugin")
-include("kotlin-plugin")
+includeBuild("plugins")
 include("sample")
+
+val includeAndroid = providers.gradleProperty("includeAndroid").orNull?.let {
+    it.toBooleanStrictOrNull() ?: error("Use -PincludeAndroid=true or -PincludeAndroid=false")
+}
+if (includeAndroid != false) {
+    val properties = Properties()
+    val local = file("local.properties")
+    if (local.isFile) local.inputStream().use { properties.load(it) }
+    val hasSdk = listOfNotNull(properties.getProperty("sdk.dir"), providers.environmentVariable("ANDROID_HOME").orNull)
+        .any { it.isNotBlank() && file(it).resolve("platforms").isDirectory }
+
+    if (hasSdk) {
+        include("sample-android")
+    } else if (includeAndroid == true) {
+        error("Android SDK not found. Set sdk.dir in local.properties or ANDROID_HOME to the SDK root and install platforms;android-36.")
+    }
+}

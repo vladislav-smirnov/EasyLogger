@@ -1,15 +1,17 @@
 package com.example.sample
 
-import io.github.airdaydreamers.easylogger.annotation.DebugLog
+import io.github.airdaydreamers.easylogger.annotation.EasyLog
+import java.lang.Thread.sleep
 
 class Sample {
-    @DebugLog
+    @EasyLog
     fun greet(name: String): String {
+        sleep(1000)
         val message = "Hello, $name!"
         return message
     }
 
-    @DebugLog
+    @EasyLog
     fun test(newNameExample: String): String {
         val message = "My name is $newNameExample!"
 
@@ -21,8 +23,8 @@ fun main() {
     println("Starting sample application...")
 
     val sample = Sample()
-    val result = sample.greet("World")
-    val result123 = sample.test("WOOOW")
+    check(sample.greet("World") == "Hello, World!")
+    check(sample.test("WOOOW") == "My name is WOOOW!")
 
     println("Sample application finished.")
 }
