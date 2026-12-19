@@ -1,0 +1,192 @@
+name: EasyLogger CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  ANDROID_PACKAGES: 'platform-tools platforms;android-36 build-tools;36.0.0'
+
+permissions:
+  contents: read
+
+jobs:
+  plugins:
+    name: Plugin Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Test the JUnit XML validator
+        run: python3 -m unittest discover -s .github/scripts/tests -v
+      - name: Check compiler and Gradle plugins
+        run: |
+          mkdir -p build/reports/ci
+          gradle_args=(-p plugins --console=plain --max-workers=4 "-Dmaven.repo.local=$(mktemp -d)" --no-build-cache)
+          # Resolve build plugins before running the test suite. Retry configuration only.
+          if ! ./gradlew "${gradle_args[@]}" help --info 2>&1 | tee build/reports/ci/resolution.log; then
+            echo "::warning::Plugin build configuration failed. Retrying once with refreshed dependencies."
+            sleep 10
+            ./gradlew "${gradle_args[@]}" help --refresh-dependencies --info --stacktrace 2>&1 | tee build/reports/ci/resolution-retry.log
+          fi
+          ./gradlew "${gradle_args[@]}" check --warning-mode all 2>&1 | tee build/reports/ci/plugins.log
+          python3 .github/scripts/verify-tests.py \
+            plugins/kotlin-plugin/build/test-results/test plugins/gradle-plugin/build/test-results/test
+        shell: bash
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: plugins
+          path: |
+            build/reports/ci/*.log
+            plugins/*/build/reports/tests/
+            plugins/*/build/test-results/
+
+  android:
+    name: ${{ matrix.title }}
+    runs-on: ubuntu-latest
+    env:
+      ORG_GRADLE_PROJECT_robolectricRepoUrl: ${{ vars.ROBOLECTRIC_REPO_URL }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: testkit
+            title: Android Plugin Tests
+            tasks: '-p plugins :gradle-plugin:androidFunctionalTest --warning-mode all'
+          - name: sample
+            title: Android Sample
+            tasks: >-
+              -PincludeAndroid=true --continue
+              :sample-android:assembleDebug :sample-android:assembleRelease
+              :sample-android:lintDebug :sample-android:testDebugUnitTest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: |
+            17
+            21
+      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
+        with:
+          packages: ${{ env.ANDROID_PACKAGES }}
+      - name: Create an isolated Robolectric runtime cache
+        shell: bash
+        run: |
+          cache_dir=$(mktemp -d "$RUNNER_TEMP/robolectric.XXXXXX")
+          echo "ORG_GRADLE_PROJECT_robolectricMavenLocal=$cache_dir" >> "$GITHUB_ENV"
+      - name: Run Android checks
+        env:
+          ANDROID_CHECKS: ${{ matrix.tasks }}
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p build/reports/ci
+          read -r -a checks <<< "$ANDROID_CHECKS"
+          ./gradlew --console=plain --max-workers=4 --no-build-cache \
+            -Dorg.gradle.java.installations.fromEnv=JAVA_HOME_17_X64,JAVA_HOME_21_X64 \
+            -Dmaven.repo.local="$(mktemp -d)" "${checks[@]}" 2>&1 | tee build/reports/ci/android.log
+      - name: Validate Android TestKit XML
+        if: matrix.name == 'testkit'
+        run: python3 .github/scripts/verify-tests.py plugins/gradle-plugin/build/test-results/androidFunctionalTest
+      - name: Validate Android sample XML
+        if: matrix.name == 'sample'
+        run: python3 .github/scripts/verify-tests.py sample-android/build/test-results/testDebugUnitTest
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: android-${{ matrix.name }}
+          path: |
+            build/reports/ci/
+            plugins/gradle-plugin/build/reports/tests/androidFunctionalTest/
+            plugins/gradle-plugin/build/test-results/androidFunctionalTest/
+            sample-android/build/reports/
+            sample-android/build/test-results/
+            sample-android/build/outputs/apk/
+            sample-android/build/outputs/mapping/release/mapping.txt
+
+  caches:
+    name: ${{ matrix.platform }} Cache Tests
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: jvm
+            platform: JVM
+            java: '17'
+          - target: android
+            platform: Android
+            java: |
+              17
+              21
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+      - if: matrix.target == 'android'
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
+        with:
+          packages: ${{ env.ANDROID_PACKAGES }}
+      - name: Verify configuration reuse, compilation restoration and incremental changes
+        env:
+          ORG_GRADLE_PROJECT_robolectricRepoUrl: ${{ vars.ROBOLECTRIC_REPO_URL }}
+        run: python3 .github/scripts/verify-caches.py ${{ matrix.target }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: caches-${{ matrix.target }}
+          path: build/reports/refactoring/15/${{ matrix.target }}/
+
+  publication:
+    name: ${{ matrix.platform }} Publication
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - consumer: jvm
+            platform: JVM
+            java: '17'
+          - consumer: android
+            platform: Android
+            java: |
+              17
+              21
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+      - name: Verify published JVM consumers without Android SDK
+        if: matrix.consumer == 'jvm'
+        run: bash .github/scripts/verify-publication.sh
+      - if: matrix.consumer == 'android'
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
+        with:
+          packages: ${{ env.ANDROID_PACKAGES }}
+      - name: Verify published Android consumer
+        if: matrix.consumer == 'android'
+        env:
+          ORG_GRADLE_PROJECT_robolectricRepoUrl: ${{ vars.ROBOLECTRIC_REPO_URL }}
+        run: bash .github/scripts/verify-publication.sh --android
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: publication-${{ matrix.consumer }}
+          path: build/reports/publication/${{ matrix.consumer }}/

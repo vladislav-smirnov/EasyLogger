@@ -1,0 +1,90 @@
+import java.util.jar.JarFile
+import org.gradle.api.artifacts.component.ModuleComponentIdentifier
+
+def candidate = 'io.github.airdaydreamers.easylogger.plugin'
+def repository = file(providers.gradleProperty('releaseCheckRepository').get())
+def catalog = extensions.getByType(VersionCatalogsExtension).named('libs')
+def version = { name -> catalog.findVersion(name).get().requiredVersion }
+def androidApp = plugins.hasPlugin('com.android.application')
+def annotation = providers.gradleProperty('expectedAnnotation').getOrElse('io.github.airdaydreamers.easylogger.annotation.EasyLog')
+def variants = androidApp ? ['Debug', 'Release'] : ['Main']
+def pluginClasspath = rootProject.buildscript.configurations.classpath
+
+tasks.register('verifyResolution') {
+    dependsOn variants.collect { it == 'Main' ? 'compileKotlin' : "compile${it}Kotlin" }
+    doLast {
+        println "Gradle ${gradle.gradleVersion}, Java ${System.getProperty('java.runtime.version')}, Maven POM repository $repository"
+        assert JavaVersion.current().majorVersion == (androidApp ? '21' : '17')
+        def inspect = { configuration, expected ->
+            def modules = configuration.incoming.resolutionResult.allComponents*.id.findAll {
+                it instanceof ModuleComponentIdentifier
+            }
+            def selected = modules.findAll { it.group == candidate }
+            println "${configuration.name} ${configuration == pluginClasspath ? selected : modules}"
+            assert selected*.module.sort() == expected.sort()
+            selected.each { id ->
+                assert id.version == version('easylogger')
+                def dir = new File(repository, "${candidate.replace('.', '/')}/${id.module}/${id.version}")
+                def base = new File(dir, "${id.module}-${id.version}")
+                assert file("${base}.pom").isFile()
+                println "${id} from ${base}.pom"
+                if (!id.module.endsWith('.gradle.plugin')) {
+                    def jars = configuration.incoming.artifacts.artifacts.findAll { it.id.componentIdentifier == id }
+                    assert jars*.file == [file("${base}.jar")]
+                    println "${id} from ${jars.first().file}"
+                }
+            }
+            modules
+        }
+        def plugins = inspect(pluginClasspath, [candidate + '.gradle.plugin', 'gradle-plugin'])
+        def kgp = plugins.findAll { it.group == 'org.jetbrains.kotlin' && it.module == 'kotlin-gradle-plugin' }
+        println "KGP $kgp"
+        assert kgp*.version == [version('kotlin')]
+        if (androidApp) {
+            def agp = plugins.findAll { it.group == 'com.android.tools.build' && it.module == 'gradle' }
+            println "AGP $agp"
+            assert agp*.version == [version('agp')]
+        }
+        variants.each { variant ->
+            def prefix = androidApp ? variant.toLowerCase() : ''
+            def compile = tasks.getByName(androidApp ? "compile${variant}Kotlin" : 'compileKotlin')
+            inspect(configurations.getByName(androidApp ? "${prefix}CompileClasspath" : 'compileClasspath'), ['easylogger-annotations'])
+            inspect(configurations.getByName(androidApp ? "${prefix}RuntimeClasspath" : 'runtimeClasspath'), [])
+            def configuration = configurations.getByName("kotlinCompilerPluginClasspath${variant}")
+            inspect(configuration, variant == 'Release' ? [] : ['kotlin-plugin'])
+            assert configuration.files == compile.pluginClasspath.files
+            def opts = compile.pluginOptions.get().collectMany { it.allOptions()[candidate] ?: [] }
+            def actualOptions = opts.collect { it.key + '=' + it.value }
+            def expectedOptions = variant == 'Release' ? [] : [
+                'enabled=true', 'logType=' + (androidApp ? 'LOG_D' : 'PRINTLN'), 'logAnnotation=' + annotation
+            ]
+            println "${compile.path} EasyLogger $actualOptions"
+            assert actualOptions.sort() == expectedOptions.sort()
+            def compilers = compile.inputs.files.findAll { it.name.startsWith('kotlin-compiler-embeddable-') }
+            assert compilers.size() == 1
+            new JarFile(compilers.first()).withCloseable { jar ->
+                def actual = jar.manifest.mainAttributes.getValue('Implementation-Version')
+                println "${compile.path} Kotlin $actual from ${jar.name}"
+                assert actual == version('kotlin') && actual.startsWith('2.')
+            }
+        }
+    }
+}
+
+if (!androidApp) {
+    tasks.named('run', JavaExec) {
+        def stdout = new ByteArrayOutputStream()
+        standardOutput = stdout
+        doFirst {
+            println "JavaExec runtime ${classpath.files}"
+            assert !classpath.files.any { it.name.startsWith('easylogger-annotations-') }
+        }
+        doLast {
+            def output = stdout.toString('UTF-8')
+            print output
+            assert output.replaceAll(/\[ran in [0-9]+ ms\]/, '[ran in N ms]').readLines() == [
+                '⇢ greet(name=World)', '⇠ greet [ran in N ms] = Hello, World!', 'Hello, World!'
+            ]
+        }
+    }
+}
