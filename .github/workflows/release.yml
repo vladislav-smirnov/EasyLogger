@@ -1,0 +1,130 @@
+name: Publish EasyLogger
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag for a draft (for example, v0.0.23 or v0.0.23-alpha)
+        required: true
+        type: string
+
+concurrency:
+  group: maven-release-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    env:
+      RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+      ATTACH_JARS_AFTER_PUBLISH: ${{ vars.ATTACH_JARS_AFTER_PUBLISH }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Validate release settings
+        id: release_settings
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ github.event.release.id }}
+        shell: bash
+        run: |
+          if [[ ! $RELEASE_TAG =~ ^v(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){2}(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+            echo "Use a valid SemVer release tag (for example, v0.0.23 or v0.0.23-alpha)." >&2
+            exit 1
+          fi
+          version="${RELEASE_TAG#v}"
+          if [[ ${version^^} == *-SNAPSHOT ]]; then
+            echo "SNAPSHOT versions cannot be published via a GitHub Release ($RELEASE_TAG)." >&2
+            exit 1
+          fi
+          case "$ATTACH_JARS_AFTER_PUBLISH" in
+            ''|true|false) ;;
+            *) echo 'ATTACH_JARS_AFTER_PUBLISH must be true or false.' >&2; exit 1 ;;
+          esac
+          if [[ $GITHUB_EVENT_NAME == workflow_dispatch ]]; then
+            if [[ $ATTACH_JARS_AFTER_PUBLISH != false ]]; then
+              echo "Draft preparation requires ATTACH_JARS_AFTER_PUBLISH=false." >&2
+              exit 1
+            fi
+            tag_commit=$(git rev-parse --quiet --verify "refs/tags/$RELEASE_TAG^{commit}" || true)
+            if [[ -n $tag_commit && $tag_commit != "$GITHUB_SHA" ]]; then
+              echo "The existing tag points to another commit." >&2
+              exit 1
+            fi
+            releases=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100")
+            draft=$(jq -c --arg tag "$RELEASE_TAG" 'first(.[][] | select(.tag_name == $tag)) // empty' <<< "$releases")
+            if [[ -z $draft ]]; then
+              echo 'generate_release_notes=true' >> "$GITHUB_OUTPUT"
+            elif ! jq -e --arg sha "$GITHUB_SHA" --arg tag_commit "$tag_commit" \
+                '.draft and (.target_commitish == $sha or $tag_commit == $sha)' \
+                <<< "$draft" >/dev/null; then
+              echo "Use a draft prepared for this exact commit." >&2
+              exit 1
+            fi
+          else
+            release=$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID")
+            if ! jq -e --arg tag "$RELEASE_TAG" '.tag_name == $tag and (.draft | not)' \
+                <<< "$release" >/dev/null; then
+              echo "The release no longer matches the published release event." >&2
+              exit 1
+            fi
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Build release JARs
+        env:
+          VERSION: ${{ steps.release_settings.outputs.version }}
+        run: ./gradlew -p plugins --no-daemon -PeasyloggerVersion="$VERSION" :gradle-plugin:jar :kotlin-plugin:jar :easylogger-annotations:jar
+      - name: Attach JARs to the GitHub Release
+        if: github.event_name == 'workflow_dispatch' || vars.ATTACH_JARS_AFTER_PUBLISH != 'false'
+        uses: softprops/action-gh-release@153bb8e04406b158c6c84fc1615b65b24149a1fe # v2.6.1
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          draft: ${{ github.event_name == 'workflow_dispatch' }}
+          target_commitish: ${{ github.event_name == 'workflow_dispatch' && github.sha || '' }}
+          generate_release_notes: ${{ steps.release_settings.outputs.generate_release_notes == 'true' }}
+          fail_on_unmatched_files: true
+          overwrite_files: true
+          files: |
+            plugins/gradle-plugin/build/libs/gradle-plugin-${{ steps.release_settings.outputs.version }}.jar
+            plugins/kotlin-plugin/build/libs/kotlin-plugin-${{ steps.release_settings.outputs.version }}.jar
+            plugins/easylogger-annotations/build/libs/easylogger-annotations-${{ steps.release_settings.outputs.version }}.jar
+      - name: Verify JARs attached to the draft
+        if: github.event_name == 'release' && vars.ATTACH_JARS_AFTER_PUBLISH == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ github.event.release.id }}
+          VERSION: ${{ steps.release_settings.outputs.version }}
+        shell: bash
+        run: |
+          assets=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?per_page=100")
+          for module in gradle-plugin kotlin-plugin easylogger-annotations; do
+            name="$module-$VERSION.jar"
+            checksum=$(sha256sum "plugins/$module/build/libs/$name")
+            digest=$(jq -r --arg name "$name" '.[][] | select(.name == $name and .state == "uploaded") | .digest // empty' <<< "$assets")
+            if [[ $digest != "sha256:${checksum%% *}" ]]; then
+              echo "Release asset $name is missing or does not match the built JAR." >&2
+              exit 1
+            fi
+          done
+      - name: Submit to Maven Central for manual publication
+        if: github.event_name == 'release'
+        env:
+          VERSION: ${{ steps.release_settings.outputs.version }}
+          ORG_GRADLE_PROJECT_signingInMemoryKey: ${{ secrets.GPG_PRIVATE_KEY }}
+          ORG_GRADLE_PROJECT_signingInMemoryKeyPassword: ${{ secrets.GPG_PASSPHRASE }}
+          ORG_GRADLE_PROJECT_mavenCentralUsername: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
+          ORG_GRADLE_PROJECT_mavenCentralPassword: ${{ secrets.MAVEN_CENTRAL_PASSWORD }}
+        run: |
+          ./gradlew -p plugins --no-daemon -PcentralRelease -PeasyloggerVersion="$VERSION" publishToMavenCentral
+          echo 'Review validation and publish the deployment in the [Central Portal](https://central.sonatype.com/publishing).' >> "$GITHUB_STEP_SUMMARY"

@@ -2,6 +2,7 @@
 agp = "9.3.1"
 easylogger = "0.0.23"
 kotlin = "2.4.21"
+maven-publish = "0.37.0"
 
 [libraries]
 asm-tree = { module = "org.ow2.asm:asm-tree", version = "9.9" }
@@ -16,3 +17,4 @@ kotlin-gradlePluginApi = { module = "org.jetbrains.kotlin:kotlin-gradle-plugin-a
 
 [plugins]
 kotlin-jvm = { id = "org.jetbrains.kotlin.jvm", version.ref = "kotlin" }
+maven-publish = { id = "com.vanniktech.maven.publish.base", version.ref = "maven-publish" }
