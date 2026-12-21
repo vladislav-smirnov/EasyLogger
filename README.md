@@ -314,6 +314,18 @@ The [CI workflow](.github/workflows/ci.yml) runs five jobs for pull requests tar
 
 Pushes to `main` and manual runs also execute the JVM and Android [cache checks](#-cache-checks). Android jobs install SDK Platform 36 and Build Tools 36.0.0. CI uploads available logs, test reports, APKs and R8 mappings even on failure.
 
+### Publish a release
+
+Publish stable releases through GitHub. Use a `vX.Y.Z` tag that matches the `easylogger` version in [the catalog](gradle/libs.versions.toml) at the release commit.
+
+1. In **Settings → Secrets and variables → Actions → Secrets**, configure `GPG_PRIVATE_KEY`, `GPG_PASSPHRASE`, `MAVEN_CENTRAL_USERNAME` and `MAVEN_CENTRAL_PASSWORD`. Store the complete armored key, starting with `-----BEGIN PGP PRIVATE KEY BLOCK-----`, in `GPG_PRIVATE_KEY`. The Maven credentials are the Central Portal user token pair for the `io.github.airdaydreamers` namespace. Make the corresponding public key available on a [Sonatype-supported keyserver](https://central.sonatype.org/publish/requirements/gpg/#distributing-your-public-key).
+2. Set `ATTACH_JARS_AFTER_PUBLISH` under **Actions → Variables** to control GitHub attachments.
+   - With `true` or no setting, publish the GitHub Release. The workflow attaches the three JARs.
+   - With `false`, use **Actions → Publish EasyLogger → Run workflow** on the branch you want to release and enter the tag. The workflow creates a draft pinned to that commit and attaches the JARs. Open the draft in **Releases**, add release notes, and publish it. Use this mode for immutable releases.
+3. After the GitHub Release goes live, the [release workflow](.github/workflows/release.yml) submits the Maven deployment with Gradle. In draft mode it first compares the SHA-256 digests of the attached JARs with the Maven publication binaries. Check the deployment in the [Central Portal](https://central.sonatype.com/publishing), then click **Publish**.
+
+If a run fails during Maven submission, check the Portal before retrying the workflow. Rerunning an upload replaces assets with the same JAR filenames.
+
 ---
 
 ## 📌 TODOs
